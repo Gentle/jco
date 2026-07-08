@@ -166,6 +166,21 @@ pub fn transpile(component: &[u8], mut opts: TranspileOpts) -> Result<Transpiled
         .translate(component)
         .map_err(|e| anyhow!(e).context("failed to translate component"))?;
 
+    // Imported core modules have no bytes to embed; they are resolved at
+    // runtime through `getCoreModule`, which only instantiation mode provides.
+    if opts.instantiation_mode.is_none()
+        && let Some((name, _)) = component
+            .component
+            .import_types
+            .values()
+            .find(|(_, ext)| matches!(ext.ty, wasmtime_environ::component::TypeDef::Module(_)))
+    {
+        bail!(
+            "component imports core module `{name}`, which requires instantiation mode \
+             (`--instantiation`) so it can be resolved at runtime via `getCoreModule`"
+        );
+    }
+
     let modules: PrimaryMap<StaticModuleIndex, core::Translation<'_>> = modules
         .into_iter()
         .map(|(_i, module)| core::Translation::new(module, opts.multi_memory))

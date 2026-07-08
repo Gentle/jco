@@ -18,9 +18,9 @@ use wasmtime_environ::component::{
 };
 use wasmtime_environ::component::{
     ExtractCallback, ImportIndex, NameMapNoIntern, Transcode,
-    TypeComponentLocalErrorContextTableIndex,
+    TypeComponentLocalErrorContextTableIndex, TypeModuleIndex,
 };
-use wasmtime_environ::{EntityIndex, FuncIndex, PrimaryMap};
+use wasmtime_environ::{EntityIndex, EntityType, FuncIndex, PrimaryMap};
 use wit_bindgen_core::abi::{self, LiftLower};
 use wit_component::StringEncoding;
 use wit_parser::abi::AbiVariant;
@@ -809,12 +809,35 @@ struct AsyncAnalysis {
     inferred_exports: HashSet<String>,
 }
 
-struct CoreFunctionAsyncAnalysis {
-    /// Core functions which transitively reach a JSPI-suspending import.
-    may_suspend: HashSet<FuncIndex>,
+enum CoreFunctionAsyncAnalysis {
+    /// A module embedded in the component, analysed per function.
+    Static {
+        /// Core functions which transitively reach a JSPI-suspending import.
+        may_suspend: HashSet<FuncIndex>,
 
-    /// Core functions which transitively require Promise-returning export bindings.
-    requires_promise_binding: HashSet<FuncIndex>,
+        /// Core functions which transitively require Promise-returning export bindings.
+        requires_promise_binding: HashSet<FuncIndex>,
+    },
+
+    /// An imported module, whose code is unknown at transpile time. It is
+    /// analysed as a whole from what it is given, so each property holds for
+    /// all of its exported functions or for none.
+    Imported {
+        /// The module's declared type, which names its exports.
+        ty: TypeModuleIndex,
+
+        /// Whether any exported function may reach a JSPI-suspending import.
+        may_suspend: bool,
+
+        /// Whether any exported function may require a Promise-returning export binding.
+        requires_promise_binding: bool,
+    },
+}
+
+/// Async properties of a single exported core function.
+struct CoreFunctionAsync {
+    may_suspend: bool,
+    requires_promise_binding: bool,
 }
 
 /// Helper structure used to generate the `instantiate` method of a component.
@@ -824,7 +847,9 @@ pub(crate) struct Instantiator<'a, 'b> {
     src: Source,
     bindgen: &'a mut JsBindgen<'b>,
     modules: &'a PrimaryMap<StaticModuleIndex, core::Translation<'a>>,
-    instances: PrimaryMap<RuntimeInstanceIndex, StaticModuleIndex>,
+    // `None` for instances of imported core modules (no static module is
+    // known at compile time; their exports are always referenced by name).
+    instances: PrimaryMap<RuntimeInstanceIndex, Option<StaticModuleIndex>>,
     types: &'a ComponentTypes,
     resolve: &'a Resolve,
     world: WorldId,
@@ -1693,32 +1718,67 @@ impl<'a> Instantiator<'a, '_> {
         }
     }
 
+    /// Whether JSPI suspension is possible anywhere in this component.
+    fn jspi_enabled(&self) -> bool {
+        self.translation
+            .trampolines
+            .iter()
+            .any(|(index, trampoline)| self.trampoline_may_suspend(index, trampoline))
+    }
+
+    /// Async properties of a core export, or `None` if it is not a function.
+    fn core_export_async(&self, export: &CoreExport<EntityIndex>) -> Option<CoreFunctionAsync> {
+        match self.async_analysis.core_functions.get(export.instance)? {
+            CoreFunctionAsyncAnalysis::Static {
+                may_suspend,
+                requires_promise_binding,
+            } => {
+                let module_idx = self.instances[export.instance]
+                    .expect("static analysis for an imported-module instance");
+                let function_idx = match &export.item {
+                    ExportItem::Index(EntityIndex::Function(index)) => *index,
+                    ExportItem::Index(_) => return None,
+                    ExportItem::Name(name) => match self.modules[module_idx].exports().get(name) {
+                        Some(EntityIndex::Function(index)) => *index,
+                        _ => return None,
+                    },
+                };
+                Some(CoreFunctionAsync {
+                    may_suspend: may_suspend.contains(&function_idx),
+                    requires_promise_binding: requires_promise_binding.contains(&function_idx),
+                })
+            }
+            CoreFunctionAsyncAnalysis::Imported {
+                ty,
+                may_suspend,
+                requires_promise_binding,
+            } => {
+                // `ExportItem::Index` is only produced for statically-known
+                // modules; imported modules always use `ExportItem::Name`.
+                let ExportItem::Name(name) = &export.item else {
+                    return None;
+                };
+                matches!(
+                    self.types[*ty].exports.get(name),
+                    Some(EntityType::Function(_))
+                )
+                .then_some(CoreFunctionAsync {
+                    may_suspend: *may_suspend,
+                    requires_promise_binding: *requires_promise_binding,
+                })
+            }
+        }
+    }
+
     /// Whether a core definition reaches a JSPI-suspending import.
     fn core_def_may_suspend(&self, def: &CoreDef) -> bool {
         match def {
             CoreDef::Trampoline(index) => {
                 self.trampoline_may_suspend(*index, &self.translation.trampolines[*index])
             }
-            CoreDef::Export(export) => {
-                let Some(module_idx) = self.instances.get(export.instance) else {
-                    return false;
-                };
-                let function_idx = match &export.item {
-                    ExportItem::Index(EntityIndex::Function(index)) => *index,
-                    ExportItem::Index(_) => return false,
-                    ExportItem::Name(name) => {
-                        let exports = self.modules[*module_idx].exports();
-                        let Some(EntityIndex::Function(index)) = exports.get(name) else {
-                            return false;
-                        };
-                        *index
-                    }
-                };
-                self.async_analysis
-                    .core_functions
-                    .get(export.instance)
-                    .is_some_and(|analysis| analysis.may_suspend.contains(&function_idx))
-            }
+            CoreDef::Export(export) => self
+                .core_export_async(export)
+                .is_some_and(|f| f.may_suspend),
             CoreDef::InstanceFlags(_) | CoreDef::UnsafeIntrinsic(_) => false,
         }
     }
@@ -1726,19 +1786,7 @@ impl<'a> Instantiator<'a, '_> {
     fn core_def_is_function(&self, def: &CoreDef) -> bool {
         match def {
             CoreDef::Trampoline(_) => true,
-            CoreDef::Export(export) => {
-                let Some(module_idx) = self.instances.get(export.instance) else {
-                    return false;
-                };
-                match &export.item {
-                    ExportItem::Index(EntityIndex::Function(_)) => true,
-                    ExportItem::Index(_) => false,
-                    ExportItem::Name(name) => matches!(
-                        self.modules[*module_idx].exports().get(name),
-                        Some(EntityIndex::Function(_))
-                    ),
-                }
-            }
+            CoreDef::Export(export) => self.core_export_async(export).is_some(),
             CoreDef::InstanceFlags(_) | CoreDef::UnsafeIntrinsic(_) => false,
         }
     }
@@ -1762,36 +1810,26 @@ impl<'a> Instantiator<'a, '_> {
                     }
                 }
             }
-            CoreDef::Export(export) => {
-                let Some(module_idx) = self.instances.get(export.instance) else {
-                    return false;
-                };
-                let function_idx = match &export.item {
-                    ExportItem::Index(EntityIndex::Function(index)) => *index,
-                    ExportItem::Index(_) => return false,
-                    ExportItem::Name(name) => {
-                        let exports = self.modules[*module_idx].exports();
-                        let Some(EntityIndex::Function(index)) = exports.get(name) else {
-                            return false;
-                        };
-                        *index
-                    }
-                };
-                self.async_analysis
-                    .core_functions
-                    .get(export.instance)
-                    .is_some_and(|analysis| {
-                        analysis.requires_promise_binding.contains(&function_idx)
-                    })
-                    || include_suspending_exports
-                        && self
-                            .async_analysis
-                            .core_functions
-                            .get(export.instance)
-                            .is_some_and(|analysis| analysis.may_suspend.contains(&function_idx))
-            }
+            CoreDef::Export(export) => self.core_export_async(export).is_some_and(|f| {
+                f.requires_promise_binding || include_suspending_exports && f.may_suspend
+            }),
             CoreDef::InstanceFlags(_) | CoreDef::UnsafeIntrinsic(_) => false,
         }
+    }
+
+    /// Whether any of a core instance's arguments crosses a synchronous
+    /// component call boundary.
+    fn crosses_sync_call_boundary<'d>(&self, mut args: impl Iterator<Item = &'d CoreDef>) -> bool {
+        args.any(|def| {
+            matches!(
+                def,
+                CoreDef::Trampoline(index)
+                    if matches!(
+                        self.translation.trampolines[*index],
+                        Trampoline::EnterSyncCall | Trampoline::SyncStartCall { .. }
+                    )
+            )
+        })
     }
 
     // Trampolines defined in is_early_trampoline() below that use:
@@ -3477,10 +3515,13 @@ impl<'a> Instantiator<'a, '_> {
                     InstantiateModule::Static(idx, args) => {
                         self.instantiate_static_module(*idx, args, *instance);
                     }
-                    // This is only needed when instantiating an imported core wasm
-                    // module which while easy to implement here is not possible to
-                    // test at this time so it's left unimplemented.
-                    InstantiateModule::Import(..) => unimplemented!(),
+                    // An imported core module: its bytes aren't embedded in the
+                    // component, so they're fetched at runtime through the same
+                    // `getCoreModule(name)` seam used for extracted cores — keyed
+                    // by the module's component import name.
+                    InstantiateModule::Import(import, args) => {
+                        self.instantiate_imported_module(*import, args, *instance);
+                    }
                 }
             }
 
@@ -3630,27 +3671,14 @@ impl<'a> Instantiator<'a, '_> {
             );
         }
 
-        let jspi_enabled = self
-            .translation
-            .trampolines
-            .iter()
-            .any(|(index, trampoline)| self.trampoline_may_suspend(index, trampoline));
+        let jspi_enabled = self.jspi_enabled();
         let suspending_functions =
             self.modules[module_idx]
                 .suspending_functions(args, jspi_enabled, |def| self.core_def_may_suspend(def));
         // A synchronous component call can import a core export which must
         // suspend internally. Only that boundary turns technical JSPI
         // suspension into a Promise-returning component export.
-        let crosses_sync_call_boundary = args.iter().any(|def| {
-            matches!(
-                def,
-                CoreDef::Trampoline(index)
-                    if matches!(
-                        self.translation.trampolines[*index],
-                        Trampoline::EnterSyncCall | Trampoline::SyncStartCall { .. }
-                    )
-            )
-        });
+        let crosses_sync_call_boundary = self.crosses_sync_call_boundary(args.iter());
         // Mutable imported/exported tables make indirect calls unsafe to run
         // directly, but do not by themselves change a component export's API
         // into a Promise-returning one. Only known suspending targets propagate
@@ -3659,11 +3687,11 @@ impl<'a> Instantiator<'a, '_> {
             self.modules[module_idx].suspending_functions(args, false, |def| {
                 self.core_def_requires_async_export(def, crosses_sync_call_boundary)
             });
-        let i = self.instances.push(module_idx);
+        let i = self.instances.push(Some(module_idx));
         let async_analysis_instance =
             self.async_analysis
                 .core_functions
-                .push(CoreFunctionAsyncAnalysis {
+                .push(CoreFunctionAsyncAnalysis::Static {
                     may_suspend: suspending_functions,
                     requires_promise_binding: async_export_functions,
                 });
@@ -3688,6 +3716,109 @@ impl<'a> Instantiator<'a, '_> {
                     module_idx.as_u32(),
                 );
             }
+        }
+    }
+
+    /// Instantiate a core module that the component *imports* rather than
+    /// defines. Its bytes aren't embedded, so they're resolved at runtime via
+    /// the caller-supplied `getCoreModule(name)` seam — keyed by the module's
+    /// component import name (e.g. a content hash). This mirrors
+    /// [`Self::instantiate_static_module`], with two differences: the import
+    /// object arrives already keyed by (module, name) so there's no flat arg
+    /// list to zip, and the module comes from `getCoreModule` instead of a
+    /// locally-compiled `module{n}`.
+    fn instantiate_imported_module(
+        &mut self,
+        import: RuntimeImportIndex,
+        args: &wasmtime_environ::prelude::IndexMap<
+            String,
+            wasmtime_environ::prelude::IndexMap<String, CoreDef>,
+        >,
+        _instance: Option<RuntimeComponentInstanceIndex>,
+    ) {
+        // The module's component import name — what `getCoreModule` is handed.
+        let (import_index, _path) = &self.component.imports[import];
+        let (import_name, import_ty) = &self.component.import_types[*import_index];
+        let import_name = import_name.clone();
+        let TypeDef::Module(module_ty) = import_ty.ty else {
+            unreachable!("core module instantiated from non-module import `{import_name}`");
+        };
+
+        // Build the JS import object from the pre-named (module, name) -> def map.
+        let mut import_obj: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
+        for (module, names) in args {
+            let dst = import_obj.entry(module.as_str()).or_default();
+            for (name, def) in names {
+                let prev = dst.insert(name.as_str(), self.core_def(def));
+                assert!(
+                    prev.is_none(),
+                    "unsupported duplicate import of `{module}::{name}`"
+                );
+            }
+        }
+
+        let mut imports = String::new();
+        if !import_obj.is_empty() {
+            imports.push_str(", {\n");
+            for (module, names) in import_obj {
+                imports.push_str(&maybe_quote_id(module));
+                imports.push_str(": {\n");
+                for (name, val) in names {
+                    imports.push_str(&maybe_quote_id(name));
+                    uwriteln!(imports, ": {val},");
+                }
+                imports.push_str("},\n");
+            }
+            imports.push('}');
+        }
+
+        // `transpile` rejects imported cores outside instantiation mode, so
+        // `getCoreModule` is always in scope here.
+        let module_expr = format!("getCoreModule('{import_name}')");
+
+        // Without the module's code there is no call graph, so analyse it as
+        // a whole: it can only suspend through what it is given. Under JSPI a
+        // table it imports or exports may also be populated with a suspending
+        // function, just as for an embedded module.
+        let defs = || args.values().flat_map(|names| names.values());
+        let module = &self.types[module_ty];
+        let has_table = module
+            .imports
+            .values()
+            .chain(module.exports.values())
+            .any(|ty| matches!(ty, EntityType::Table(_)));
+        let may_suspend =
+            defs().any(|def| self.core_def_may_suspend(def)) || (has_table && self.jspi_enabled());
+        // As for an embedded module, tables alone never make an export
+        // Promise-returning.
+        let crosses_sync_call_boundary = self.crosses_sync_call_boundary(defs());
+        let requires_promise_binding =
+            defs().any(|def| self.core_def_requires_async_export(def, crosses_sync_call_boundary));
+
+        // No static module backs this instance; its exports are by name.
+        let i = self.instances.push(None);
+        let async_analysis_instance =
+            self.async_analysis
+                .core_functions
+                .push(CoreFunctionAsyncAnalysis::Imported {
+                    ty: module_ty,
+                    may_suspend,
+                    requires_promise_binding,
+                });
+        assert_eq!(i, async_analysis_instance);
+        let iu32 = i.as_u32();
+        let instantiate = self.bindgen.intrinsic(Intrinsic::InstantiateCore);
+        uwriteln!(self.src.js, "let exports{iu32};");
+
+        match self.bindgen.opts.instantiation_mode {
+            Some(InstantiationMode::Sync) => uwriteln!(
+                self.src.js_init,
+                "({{ exports: exports{iu32} }} = {instantiate}({module_expr}{imports}));",
+            ),
+            _ => uwriteln!(
+                self.src.js_init,
+                "({{ exports: exports{iu32} }} = yield {instantiate}(yield {module_expr}{imports}));",
+            ),
         }
     }
 
@@ -5253,7 +5384,11 @@ impl<'a> Instantiator<'a, '_> {
                 let module_idx = self
                     .instances
                     .get(export.instance)
-                    .expect("unexpectedly missing export instance");
+                    .expect("unexpectedly missing export instance")
+                    .as_ref()
+                    // `ExportItem::Index` is only produced for statically-known
+                    // modules; imported modules always use `ExportItem::Name`.
+                    .expect("core export by index on an imported-module instance");
                 let module = &self
                     .modules
                     .get(*module_idx)
@@ -5278,6 +5413,18 @@ impl<'a> Instantiator<'a, '_> {
         let mut import_resource_map = ResourceMap::new();
         for (_import_name, (import_idx, _import_path)) in self.component.imports.iter() {
             let (import_name, import_type_def) = &self.component.import_types[*import_idx];
+            // Imported core modules have no WIT-world representation — they're
+            // resolved structurally via `getCoreModule`, not through interface
+            // bindings — so there's no import mapping to process here.
+            if matches!(
+                import_type_def,
+                ComponentExtern {
+                    ty: TypeDef::Module(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
             let import_world_key = &self
                 .imports
                 .get(import_name)
