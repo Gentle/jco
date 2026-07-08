@@ -628,7 +628,9 @@ pub(crate) struct Instantiator<'a, 'b> {
     src: Source,
     bindgen: &'a mut JsBindgen<'b>,
     modules: &'a PrimaryMap<StaticModuleIndex, core::Translation<'a>>,
-    instances: PrimaryMap<RuntimeInstanceIndex, StaticModuleIndex>,
+    // `None` for instances of imported core modules (no static module is
+    // known at compile time; their exports are always referenced by name).
+    instances: PrimaryMap<RuntimeInstanceIndex, Option<StaticModuleIndex>>,
     types: &'a ComponentTypes,
     resolve: &'a Resolve,
     world: WorldId,
@@ -2760,10 +2762,13 @@ impl<'a> Instantiator<'a, '_> {
                     InstantiateModule::Static(idx, args) => {
                         self.instantiate_static_module(*idx, args, *instance);
                     }
-                    // This is only needed when instantiating an imported core wasm
-                    // module which while easy to implement here is not possible to
-                    // test at this time so it's left unimplemented.
-                    InstantiateModule::Import(..) => unimplemented!(),
+                    // An imported core module: its bytes aren't embedded in the
+                    // component, so they're fetched at runtime through the same
+                    // `getCoreModule(name)` seam used for extracted cores — keyed
+                    // by the module's component import name.
+                    InstantiateModule::Import(import, args) => {
+                        self.instantiate_imported_module(*import, args, *instance);
+                    }
                 }
             }
 
@@ -2897,7 +2902,7 @@ impl<'a> Instantiator<'a, '_> {
             imports.push('}');
         }
 
-        let i = self.instances.push(module_idx);
+        let i = self.instances.push(Some(module_idx));
         let iu32 = i.as_u32();
         let instantiate = self.bindgen.intrinsic(Intrinsic::InstantiateCore);
         uwriteln!(self.src.js, "let exports{iu32};");
@@ -2918,6 +2923,83 @@ impl<'a> Instantiator<'a, '_> {
                     module_idx.as_u32(),
                 );
             }
+        }
+    }
+
+    /// Instantiate a core module that the component *imports* rather than
+    /// defines. Its bytes aren't embedded, so they're resolved at runtime via
+    /// the caller-supplied `getCoreModule(name)` seam — keyed by the module's
+    /// component import name (e.g. a content hash). This mirrors
+    /// [`Self::instantiate_static_module`], with two differences: the import
+    /// object arrives already keyed by (module, name) so there's no flat arg
+    /// list to zip, and the module comes from `getCoreModule` instead of a
+    /// locally-compiled `module{n}`.
+    fn instantiate_imported_module(
+        &mut self,
+        import: RuntimeImportIndex,
+        args: &wasmtime_environ::prelude::IndexMap<
+            String,
+            wasmtime_environ::prelude::IndexMap<String, CoreDef>,
+        >,
+        _instance: Option<RuntimeComponentInstanceIndex>,
+    ) {
+        // The module's component import name — what `getCoreModule` is handed.
+        let (import_index, _path) = &self.component.imports[import];
+        let (import_name, _) = &self.component.import_types[*import_index];
+        let import_name = import_name.clone();
+
+        // Build the JS import object from the pre-named (module, name) -> def map.
+        let mut import_obj: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
+        for (module, names) in args {
+            let dst = import_obj.entry(module.as_str()).or_default();
+            for (name, def) in names {
+                let prev = dst.insert(name.as_str(), self.core_def(def));
+                assert!(
+                    prev.is_none(),
+                    "unsupported duplicate import of `{module}::{name}`"
+                );
+            }
+        }
+
+        let mut imports = String::new();
+        if !import_obj.is_empty() {
+            imports.push_str(", {\n");
+            for (module, names) in import_obj {
+                imports.push_str(&maybe_quote_id(module));
+                imports.push_str(": {\n");
+                for (name, val) in names {
+                    imports.push_str(&maybe_quote_id(name));
+                    uwriteln!(imports, ": {val},");
+                }
+                imports.push_str("},\n");
+            }
+            imports.push('}');
+        }
+
+        // Imported cores are only resolvable through `getCoreModule`, which
+        // exists solely in instantiation mode.
+        assert!(
+            self.bindgen.opts.instantiation_mode.is_some(),
+            "imported core module `{import_name}` requires instantiation mode \
+             (`--instantiation`), where `getCoreModule` resolves it at runtime"
+        );
+        let module_expr = format!("getCoreModule('{import_name}')");
+
+        // No static module backs this instance; its exports are by name.
+        let i = self.instances.push(None);
+        let iu32 = i.as_u32();
+        let instantiate = self.bindgen.intrinsic(Intrinsic::InstantiateCore);
+        uwriteln!(self.src.js, "let exports{iu32};");
+
+        match self.bindgen.opts.instantiation_mode {
+            Some(InstantiationMode::Sync) => uwriteln!(
+                self.src.js_init,
+                "({{ exports: exports{iu32} }} = {instantiate}({module_expr}{imports}));",
+            ),
+            _ => uwriteln!(
+                self.src.js_init,
+                "({{ exports: exports{iu32} }} = yield {instantiate}(yield {module_expr}{imports}));",
+            ),
         }
     }
 
@@ -4264,7 +4346,11 @@ impl<'a> Instantiator<'a, '_> {
                 let module_idx = self
                     .instances
                     .get(export.instance)
-                    .expect("unexpectedly missing export instance");
+                    .expect("unexpectedly missing export instance")
+                    .as_ref()
+                    // `ExportItem::Index` is only produced for statically-known
+                    // modules; imported modules always use `ExportItem::Name`.
+                    .expect("core export by index on an imported-module instance");
                 let module = &self
                     .modules
                     .get(*module_idx)
@@ -4289,6 +4375,12 @@ impl<'a> Instantiator<'a, '_> {
         let mut import_resource_map = ResourceMap::new();
         for (_import_name, (import_idx, _import_path)) in self.component.imports.iter() {
             let (import_name, import_type_def) = &self.component.import_types[*import_idx];
+            // Imported core modules have no WIT-world representation — they're
+            // resolved structurally via `getCoreModule`, not through interface
+            // bindings — so there's no import mapping to process here.
+            if matches!(import_type_def, TypeDef::Module(_)) {
+                continue;
+            }
             let import_world_key = &self
                 .imports
                 .get(import_name)
