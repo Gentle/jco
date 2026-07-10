@@ -12,6 +12,7 @@ use wit_parser::{Package, Resolve, Stability, Type, TypeDefKind, TypeId, WorldId
 
 mod core;
 mod files;
+mod strip_debug;
 mod transpile_bindgen;
 mod ts_bindgen;
 
@@ -221,7 +222,20 @@ pub fn transpile(component: &[u8], mut opts: TranspileOpts) -> Result<Transpiled
 
     let mut files_out: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, source) in files.iter() {
-        files_out.push((name.to_string(), source.to_vec()));
+        // Post-render, not per-emission: the debug calls are embedded in the
+        // intrinsics' template strings, so stripping the rendered JS is the
+        // one point that catches every current and future emission site.
+        let contents = if opts.strip_debug_log && name.ends_with(".js") {
+            match std::str::from_utf8(source) {
+                Ok(src) => {
+                    strip_debug::strip_debug_calls(src, Intrinsic::DebugLog.name()).into_bytes()
+                }
+                Err(_) => source.to_vec(),
+            }
+        } else {
+            source.to_vec()
+        };
+        files_out.push((name.to_string(), contents));
     }
     Ok(Transpiled {
         files: files_out,
