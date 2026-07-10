@@ -115,6 +115,13 @@ pub struct TranspileOpts {
     /// Whether the core module(s) to be wrapped were actually transpiled from Wasm to JS (asm.js) and thus need shimming for i64
     #[builder(default)]
     pub asmjs: bool,
+    /// Strip the `_debugLog` scaffolding (calls plus their argument payloads)
+    /// from the generated JS. The calls are guarded by a runtime `JCO_DEBUG`
+    /// env check that minifiers cannot prove false, so this is the only way
+    /// to shed those bytes; on debug-heavy async output it is roughly half
+    /// the unminified size.
+    #[builder(default)]
+    pub strip_debug_log: bool,
 }
 
 #[derive(Default, Clone, Debug)]
