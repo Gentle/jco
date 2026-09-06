@@ -1297,7 +1297,8 @@ impl<'a> Instantiator<'a, '_> {
                 | Trampoline::TaskCancel { .. }
                 | Trampoline::TaskReturn { .. }
                 | Trampoline::ThreadYield { .. }
-                | Trampoline::ThreadYieldToSuspended { .. }
+                | Trampoline::ThreadYieldThenResume { .. }
+                | Trampoline::ThreadYieldThenPromote { .. }
                 | Trampoline::WaitableJoin { .. }
                 | Trampoline::WaitableSetDrop { .. }
                 | Trampoline::WaitableSetNew { .. }
@@ -2801,16 +2802,21 @@ impl<'a> Instantiator<'a, '_> {
                     "#,
                 );
             }
-            Trampoline::ThreadIndex => todo!("Trampoline::ThreadIndex"),
+            Trampoline::ThreadIndex { .. } => todo!("Trampoline::ThreadIndex"),
             Trampoline::ThreadNewIndirect { .. } => todo!("Trampoline::ThreadNewIndirect"),
+            Trampoline::ThreadResumeLater { .. } => todo!("Trampoline::ThreadResumeLater"),
             Trampoline::ThreadSuspend { .. } => todo!("Trampoline::ThreadSuspend"),
-            Trampoline::ThreadSuspendTo { .. } => todo!("Trampoline::ThreadSuspendTo"),
-            Trampoline::ThreadUnsuspend { .. } => todo!("Trampoline::ThreadUnsuspend"),
-            Trampoline::ThreadYieldToSuspended { .. } => {
-                todo!("Trampoline::ThreadYieldToSuspended")
+            Trampoline::ThreadSuspendThenResume { .. } => {
+                todo!("Trampoline::ThreadSuspendThenResume")
             }
-            Trampoline::ThreadSuspendToSuspended { .. } => {
-                todo!("Trampoline::ThreadYieldToSuspended")
+            Trampoline::ThreadSuspendThenPromote { .. } => {
+                todo!("Trampoline::ThreadSuspendThenPromote")
+            }
+            Trampoline::ThreadYieldThenResume { .. } => {
+                todo!("Trampoline::ThreadYieldThenResume")
+            }
+            Trampoline::ThreadYieldThenPromote { .. } => {
+                todo!("Trampoline::ThreadYieldThenPromote")
             }
 
             Trampoline::Trap => {

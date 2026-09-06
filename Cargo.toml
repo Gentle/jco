@@ -45,7 +45,7 @@ webidl2wit = { version = "0.1.1", default-features = false }
 xshell = { version = "0.2.7", default-features = false }
 
 wasmtime = { version = "47.0.2", default-features = false }
-wasmtime-environ = { version = "47.0.2", features= [ "component-model", "compile", "anyhow" ] }
+wasmtime-environ = { version = "48.0.1", features= [ "component-model", "compile", "anyhow" ] }
 
 wasm-encoder = { version = "0.254.0", default-features = false }
 wasm-metadata = { version = "0.254.0", default-features = false }
