@@ -1130,6 +1130,22 @@ impl<'a> Instantiator<'a, '_> {
             assert_eq!(i, *index);
         }
 
+        // Classify suspending lowered imports before any core module is
+        // instantiated: the JSPI analysis of a core reads them, but their
+        // initializers can come after it (e.g. wit-component's shim layout,
+        // where imports are lowered only for the fixup module), so they are
+        // not yet processed when the core is.
+        for init in self.component.initializers.iter() {
+            if let GlobalInitializer::LowerImport { index, import } = init
+                && self.lowered_import_may_suspend(*index, *import)
+            {
+                let (_, trampoline, _) = self.lowering_options[*index];
+                self.async_analysis
+                    .suspending_trampolines
+                    .insert(trampoline);
+            }
+        }
+
         if let Some(InstantiationMode::Async) = self.bindgen.opts.instantiation_mode {
             // To avoid uncaught promise rejection errors, we attach an intermediate
             // Promise.all with a rejection handler, if there are multiple promises.
@@ -3805,33 +3821,58 @@ impl<'a> Instantiator<'a, '_> {
         None
     }
 
-    fn lower_import(&mut self, index: LoweredIndex, import: RuntimeImportIndex) {
-        let (options, trampoline, func_ty) = self.lowering_options[index];
-
-        // Get the world key for the CM import
+    /// The WIT function behind a lowered component import, with its name and
+    /// the name of its interface (if any).
+    fn lowered_import_func(
+        &self,
+        import: RuntimeImportIndex,
+    ) -> (&'a Function, &'a str, Option<&'a str>) {
+        let resolve: &'a Resolve = self.resolve;
         let (import_index, path) = &self.component.imports[import];
         let (import_name, _) = &self.component.import_types[*import_index];
         let world_key = &self.imports[import_name];
+        match &resolve.worlds[self.world].imports[world_key] {
+            WorldItem::Function(func) => {
+                assert_eq!(path.len(), 0);
+                (func, import_name, None)
+            }
+            WorldItem::Interface { id, .. } => {
+                assert_eq!(path.len(), 1);
+                let iface = &resolve.interfaces[*id];
+                let func = &iface.functions[&path[0]];
+                (
+                    func,
+                    &path[0],
+                    Some(iface.name.as_deref().unwrap_or(import_name)),
+                )
+            }
+            WorldItem::Type { .. } => unreachable!("unexpected imported world item type"),
+        }
+    }
 
-        // Determine the name of the function
-        let (func, func_name, iface_name) =
-            match &self.resolve.worlds[self.world].imports[world_key] {
-                WorldItem::Function(func) => {
-                    assert_eq!(path.len(), 0);
-                    (func, import_name, None)
-                }
-                WorldItem::Interface { id, .. } => {
-                    assert_eq!(path.len(), 1);
-                    let iface = &self.resolve.interfaces[*id];
-                    let func = &iface.functions[&path[0]];
-                    (
-                        func,
-                        &path[0],
-                        Some(iface.name.as_deref().unwrap_or_else(|| import_name)),
-                    )
-                }
-                WorldItem::Type { .. } => unreachable!("unexpected imported world item type"),
-            };
+    /// Whether a lowered component import may suspend: it is async, or a
+    /// host-async (JSPI) import.
+    fn lowered_import_may_suspend(&self, index: LoweredIndex, import: RuntimeImportIndex) -> bool {
+        let (options, _, func_ty) = self.lowering_options[index];
+        let (import_index, _) = &self.component.imports[import];
+        let (import_name, _) = &self.component.import_types[*import_index];
+        let (func, _, _) = self.lowered_import_func(import);
+        is_async_fn(func, options)
+            || self.types[func_ty].async_
+            || requires_async_porcelain(
+                FunctionIdentifier::Fn(func),
+                import_name,
+                &self.async_imports,
+            )
+    }
+
+    fn lower_import(&mut self, index: LoweredIndex, import: RuntimeImportIndex) {
+        let (options, trampoline, func_ty) = self.lowering_options[index];
+
+        let (import_index, _) = &self.component.imports[import];
+        let (import_name, _) = &self.component.import_types[*import_index];
+        let world_key = &self.imports[import_name];
+        let (func, func_name, iface_name) = self.lowered_import_func(import);
 
         let is_async = is_async_fn(func, options);
 
@@ -3848,11 +3889,13 @@ impl<'a> Instantiator<'a, '_> {
             import_name,
             &self.async_imports,
         );
-        if is_async || self.types[func_ty].async_ || requires_async_porcelain {
+        debug_assert_eq!(
+            is_async || self.types[func_ty].async_ || requires_async_porcelain,
             self.async_analysis
                 .suspending_trampolines
-                .insert(trampoline);
-        }
+                .contains(&trampoline),
+            "lowered import suspension classified inconsistently",
+        );
 
         // A labeled import of a named interface (the component model
         // `implements` feature) falls back to a mapping for the implemented

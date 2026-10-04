@@ -204,4 +204,37 @@ suite('Host Import Async (JSPI)', () => {
             await rm(outFile);
         } catch {}
     });
+
+    // The callback reaches `host-call` only through wit-component's shim
+    // table, which is patched after the main core is instantiated.
+    test.concurrent('callback reaching a JSPI import through a shim table (NodeJS, JSPI)', async () => {
+        const { instance, cleanup } = await setupAsyncTest({
+            asyncMode: 'jspi',
+            component: {
+                name: 'shim-lowered-callback',
+                path: fileURLToPath(new URL('./fixtures/components/p3/shim-lowered-callback.wat', import.meta.url)),
+                imports: {
+                    'host-call': {
+                        default: async () => {
+                            await new Promise((resolve) => setTimeout(resolve, 1));
+                            return 42;
+                        },
+                    },
+                },
+            },
+            jco: {
+                transpile: {
+                    extraArgs: {
+                        asyncImports: ['host-call'],
+                    },
+                },
+            },
+        });
+
+        try {
+            assert.strictEqual(await instance.run(), 42);
+        } finally {
+            await cleanup();
+        }
+    });
 });
